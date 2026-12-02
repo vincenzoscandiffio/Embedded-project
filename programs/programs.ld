@@ -14,7 +14,14 @@ SECTIONS
         *(.rodata*)
     } > PROG_RAM
 
-    .data :
+    /* W^X (B2): the kernel makes the code (.text and .rodata, above) read-only
+     * and executable and everything after it read-write and never executable.
+     * The MPU can only split the slot in steps of 32 to 512 bytes
+     * (kernel/mpu.c, mpu_code_size), so the data starts on a 512-byte boundary,
+     * which is a multiple of every such step. The alignment is written on
+     * the section itself: a separate `. = ALIGN(512);` line is ignored for a
+     * section placed with `> PROG_RAM`. */
+    .data ALIGN(512) :
     {
         *(.data*)
     } > PROG_RAM

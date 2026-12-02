@@ -34,6 +34,7 @@
 #include "kernel/trace.h"
 #include "kernel/image.h"
 #include "kernel/kprintf.h"
+#include "kernel/mpu.h"
 
 /* Every service has the same shape: up to three arguments (the
  * caller's r0, r1, r2) and one result (which becomes the caller's r0).
@@ -46,6 +47,17 @@ typedef uint32_t ( *syscall_fn )( uint32_t a0, uint32_t a1, uint32_t a2 );
 static int in_range( uint32_t p, uint32_t len, uint32_t start, uint32_t end )
 {
     return p >= start && p <= end && len <= end - p;
+}
+
+/* Is [p, p + len) inside the part of the caller's partition that it may
+ * WRITE? For a loaded program that is the partition without the read-only
+ * code area at its start (B2, W^X): the kernel must not write into the
+ * code on the caller's behalf either, or a program could change its own
+ * code through a system call. For the shell and the idle task code_size is
+ * 0, so it is the whole partition, as before. */
+static int in_writable( const struct tcb *t, uint32_t p, uint32_t len )
+{
+    return in_range( p, len, t->part_start + t->code_size, t->part_end );
 }
 
 /* SYS_WRITE: a0 = buf, a1 = len. Put as many bytes as fit into the
@@ -142,7 +154,7 @@ static uint32_t sys_delay_until_impl( uint32_t a0, uint32_t a1, uint32_t a2 )
      * SYS_WRITE, accept the address only inside the caller's own
      * partition, or a task could make the kernel write anywhere. It
      * must also be a multiple of 4, as every uint32_t is. */
-    if ( !in_range( a0, sizeof( uint32_t ), t->part_start, t->part_end )
+    if ( !in_writable( t, a0, sizeof( uint32_t ) )
          || ( a0 & 3 ) != 0 )
         return ( uint32_t ) -1;
 
@@ -218,9 +230,9 @@ static uint32_t sys_image_name_impl( uint32_t a0, uint32_t a1, uint32_t a2 )
     if ( capacity < 1 || capacity > 16 )
         return ( uint32_t ) -1;
 
-    /* The destination must lie entirely inside the caller's partition.
-     * FLASH is NOT a valid destination (6.5). */
-    if ( !in_range( a1, capacity, t->part_start, t->part_end ) )
+    /* The destination must lie entirely inside the caller's partition (and
+     * not in its read-only code, B2). FLASH is NOT a valid destination (6.5). */
+    if ( !in_writable( t, a1, capacity ) )
         return ( uint32_t ) -1;
 
     /* Get the entry from the validated image. */
@@ -271,7 +283,9 @@ extern uint32_t __program_slots_start[];
 #define SHT_NOBITS      8
 #define SHT_REL         9
 #define SHT_RELA        4
+#define SHF_WRITE       0x1
 #define SHF_ALLOC       0x2
+#define SHF_EXECINSTR   0x4
 #define R_ARM_ABS32     2
 #define R_ARM_THM_CALL  10
 #define R_ARM_THM_JUMP24 30
@@ -400,7 +414,6 @@ static int load_elf( const struct image_entry *e, unsigned slot )
 
     int has_load = 0;
     uint32_t min_vaddr = 0xFFFFFFFFu;
-    uint32_t load_end_file = 0;   /* end of file-backed content in virtual memory */
     uint32_t load_end_mem  = 0;   /* end of memory (includes BSS) */
 
     for ( uint16_t i = 0; i < eh->e_phnum; i++ )
@@ -422,10 +435,7 @@ static int load_elf( const struct image_entry *e, unsigned slot )
         if ( ph[i].p_vaddr < min_vaddr )
             min_vaddr = ph[i].p_vaddr;
 
-        uint32_t seg_file_end = ph[i].p_vaddr + ph[i].p_filesz;
         uint32_t seg_mem_end  = ph[i].p_vaddr + ph[i].p_memsz;
-        if ( seg_file_end > load_end_file )
-            load_end_file = seg_file_end;
         if ( seg_mem_end > load_end_mem )
             load_end_mem = seg_mem_end;
     }
@@ -525,6 +535,14 @@ static int load_elf( const struct image_entry *e, unsigned slot )
 
             uint32_t site = rels[r].r_offset;
 
+            /* The site must lie inside the section this relocation section
+             * is for, and that section must have contents in the file (it
+             * is not BSS): a relocation just past the end of .text, in the
+             * padding in front of .data, or in BSS is refused. */
+            if ( target_sh->sh_type == SHT_NOBITS || site < target_sh->sh_addr
+                 || !fits( site - target_sh->sh_addr, 4, target_sh->sh_size ) )
+                return -4;
+
             if ( r_type == R_ARM_ABS32 )
             {
                 /* Must be word-aligned and inside loaded memory. */
@@ -580,12 +598,50 @@ static int load_elf( const struct image_entry *e, unsigned slot )
         }
     }
 
-    /* 4. Entry point validation */
+    /* 3b. W^X (B2): find the code. The MPU will make [0, code_size) of the
+     * slot read-only and executable, and everything above it (data, BSS,
+     * stack) read-write and never executable, so the linker script puts
+     * the writable sections after the code, on a 512-byte boundary
+     * (programs/programs.ld). Refuse a program whose layout cannot be
+     * protected that way. */
+    uint32_t code_end = 0;
+    for ( uint16_t i = 0; i < shnum; i++ )
+    {
+        uint32_t flags = sh[i].sh_flags;
+        if ( ( flags & SHF_ALLOC ) == 0 || sh[i].sh_size == 0 )
+            continue;
+        if ( !fits( sh[i].sh_addr, sh[i].sh_size, SLOT_CODE ) )
+            return -4;
+        if ( ( flags & SHF_EXECINSTR ) && ( flags & SHF_WRITE ) )
+            return -4;  /* writable and executable at once */
+        if ( ( flags & SHF_EXECINSTR ) && sh[i].sh_addr + sh[i].sh_size > code_end )
+            code_end = sh[i].sh_addr + sh[i].sh_size;
+    }
+    if ( code_end == 0 )
+        return -4;      /* no code */
+    uint32_t code_size = mpu_code_size( code_end );
+    for ( uint16_t i = 0; i < shnum; i++ )
+    {
+        if ( ( sh[i].sh_flags & SHF_ALLOC ) && ( sh[i].sh_flags & SHF_WRITE )
+             && sh[i].sh_size != 0 && sh[i].sh_addr < code_size )
+            return -4;  /* writable data inside the read-only code area */
+    }
+
+    /* 4. Entry point validation: a Thumb address inside the code. */
     uint32_t entry_raw = eh->e_entry;
     if ( ( entry_raw & 1 ) == 0 )
         return -4;  /* must be Thumb */
-    if ( !fits( entry_raw & ~1u, 2, load_end_file ) )
-        return -4;  /* must be inside code/file-backed content */
+    int entry_in_code = 0;
+    for ( uint16_t i = 0; i < shnum; i++ )
+    {
+        if ( ( sh[i].sh_flags & SHF_ALLOC ) && ( sh[i].sh_flags & SHF_EXECINSTR )
+             && sh[i].sh_size >= 2
+             && ( entry_raw & ~1u ) >= sh[i].sh_addr
+             && ( entry_raw & ~1u ) - sh[i].sh_addr <= sh[i].sh_size - 2 )
+            entry_in_code = 1;
+    }
+    if ( !entry_in_code )
+        return -4;
 
     /* ================================================================ */
     /* PHASE 2: Copying and Relocation (all validations passed)         */
@@ -638,7 +694,16 @@ static int load_elf( const struct image_entry *e, unsigned slot )
     void ( *entry_fn )( void ) = ( void ( * )( void ) ) ( uintptr_t ) ( base + entry_raw );
     uint32_t *stack_top = ( uint32_t * ) ( uintptr_t ) ( base + SLOT_SIZE );
 
-    return task_program_create( slot, e->name, entry_fn, stack_top, 1 );
+    /* executable = 0: the slot as a whole is never executable; only the
+     * code area (region 2, from code_size) is. */
+    int id = task_program_create( slot, e->name, entry_fn, stack_top, 0 );
+    if ( id >= 0 )
+    {
+        /* Still inside the SVCall exception: PendSV cannot switch to the
+         * new task before this field is set. */
+        tasks[PROGRAM_TASK_FIRST + slot].code_size = code_size;
+    }
+    return id;
 }
 
 static uint32_t sys_program_run_impl( uint32_t a0, uint32_t a1, uint32_t a2 )

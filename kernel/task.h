@@ -63,6 +63,9 @@ struct tcb {
     uint32_t wait_id;           /* if WAITING: loaded task being joined */
     uint32_t *wait_result;      /* caller's saved r0, completed by task exit */
     uint8_t executable;         /* project MPU policy input */
+    uint32_t code_size;         /* loaded program (B2, W^X): bytes at the start of the
+                                   partition that are code, read-only and executable
+                                   (from mpu_code_size); 0 = no code/data split */
 };
 
 #define PROGRAM_SLOT_COUNT 4

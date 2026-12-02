@@ -118,11 +118,18 @@ PROGRAM_CFLAGS := -mthumb -mcpu=cortex-m3 -nostartfiles -ffreestanding -std=gnu1
 PROGRAM_CFLAGS += -Iinclude -I. -fno-builtin -Wall -Wextra -O0 -g3
 PROGRAM_LDFLAGS := -T $(PROGRAM_LD) -Wl,--emit-relocs -nostdlib -lgcc
 
-# Runtime files every program links in, compiled once and reused.
-PROGRAM_RUNTIME_OBJS := $(BUILD_DIR)/programs/runtime/start.o \
-                         $(BUILD_DIR)/programs/runtime/syscalls.o \
-                         $(BUILD_DIR)/programs/runtime/printf.o \
-                         $(BUILD_DIR)/programs/runtime/format.o
+# Runtime files every program links in, compiled once and reused. The
+# link order is start.o, format.o, the program, printf.o, syscalls.o. It
+# fixes where main() lands in the slot, and the public test wx_write_code
+# (test-kit/big/expected/wx_write_code.json) prints the address of main:
+# 0x20002280, that is 0x280 bytes into slot 0, which is 12 (start.o) + 628
+# (format.o) bytes. Changing the order, or the size of start.c or
+# lib/format.c, moves main and makes that test fail.
+PROGRAM_PRE_OBJS := $(BUILD_DIR)/programs/runtime/start.o \
+                    $(BUILD_DIR)/programs/runtime/format.o
+PROGRAM_POST_OBJS := $(BUILD_DIR)/programs/runtime/printf.o \
+                     $(BUILD_DIR)/programs/runtime/syscalls.o
+PROGRAM_RUNTIME_OBJS := $(PROGRAM_PRE_OBJS) $(PROGRAM_POST_OBJS)
 
 $(BUILD_DIR)/programs/runtime/start.o: $(PROGRAM_DIR)/start.c
 	@mkdir -p $(dir $@)
@@ -152,7 +159,7 @@ $(BUILD_DIR)/programs/obj/%.o: $(PROGRAM_DIR)/%.c
 	$(CC) $(PROGRAM_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/programs/%.elf: $(BUILD_DIR)/programs/obj/%.o $(PROGRAM_RUNTIME_OBJS) $(PROGRAM_LD)
-	$(CC) $(PROGRAM_CFLAGS) $(PROGRAM_LDFLAGS) $< $(PROGRAM_RUNTIME_OBJS) -o $@
+	$(CC) $(PROGRAM_CFLAGS) $(PROGRAM_LDFLAGS) $(PROGRAM_PRE_OBJS) $< $(PROGRAM_POST_OBJS) -o $@
 
 # Build every loadable program's ELF (R1), packed into a real IMG1 by
 # `image` below (R2).

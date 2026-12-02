@@ -190,7 +190,7 @@ uint32_t task_start_first( void )
     /* MPU region 1 = this task's partition, so the task may use it. */
     mpu_set_task_region( tcb_current->part_start,
                          tcb_current->part_end - tcb_current->part_start,
-                         tcb_current->executable );
+                         tcb_current->executable, tcb_current->code_size );
 
     /* The first task is entered by the return from this SVCall
      * exception, not by PendSV. That return pops only the 8-word
@@ -447,7 +447,7 @@ void task_switch_context( void )
      * task's partition is off limits, so isolation holds across the
      * switch. */
     mpu_set_task_region( next->part_start, next->part_end - next->part_start,
-                         next->executable );
+                         next->executable, next->code_size );
 
     /* Write the switch in the trace, but only if the task really
      * changed (a task that keeps the CPU is not a switch). The
