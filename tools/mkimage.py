@@ -109,8 +109,11 @@ def main(argv=None):
     if image_size > MAX_IMAGE_SIZE:
         parser.error(f"image is {image_size} bytes, maximum is {MAX_IMAGE_SIZE} (2 MiB)")
 
-    with open(args.output, "wb") as f:
-        f.write(image)
+    try:
+        with open(args.output, "wb") as f:
+            f.write(image)
+    except OSError as exc:
+        parser.error(f"cannot write {args.output!r}: {exc.strerror}")
 
     print(f"IMG1: {args.output} ({image_size} bytes, {len(entries)} programs)")
     return 0

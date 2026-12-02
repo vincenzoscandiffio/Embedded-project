@@ -508,6 +508,15 @@ static int load_elf( const struct image_entry *e, unsigned slot )
             uint32_t r_type = ELF32_R_TYPE( rels[r].r_info );
             uint32_t r_sym  = ELF32_R_SYM( rels[r].r_info );
 
+            /* Any other type in a loaded section is refused with the
+             * message first (6.3), whatever its symbol looks like. */
+            if ( r_type != R_ARM_ABS32 && r_type != R_ARM_THM_CALL
+              && r_type != R_ARM_THM_JUMP24 )
+            {
+                kprintf( "loader: unsupported relocation type %u\n", r_type );
+                return -4;
+            }
+
             if ( r_sym >= sym_count )
                 return -4;
             /* Defined symbols only (SHN_UNDEF = 0 refused). */
@@ -567,11 +576,6 @@ static int load_elf( const struct image_entry *e, unsigned slot )
                 }
                 if ( !in_file )
                     return -4;
-            }
-            else
-            {
-                kprintf( "loader: unsupported relocation type %u\n", r_type );
-                return -4;
             }
         }
     }
