@@ -1,132 +1,302 @@
-# Scratch-OS Project Base
+# Scratch-OS: loading and running programs (Big version)
 
-This directory is the starting point for the program-loader project. It builds
-and boots on QEMU before you add project code, but it is not a loader solution:
-the shell, image reader, program loader, per-slot MPU policy, program build
-files, and image-building tool are deliberately absent.
+This project extends the course's scratch-OS (ARM Cortex-M3, QEMU board
+`mps2-an385`). Programs are built separately from the kernel, packed into one
+read-only image, and loaded into RAM only when the user runs them from a small
+shell. The task is defined in [assignment.md](assignment.md).
 
-## Starting point
+```text
+scratch> run print_plain
+loader: print_plain slot=0 base=0x20002000 id=4
+print_plain: hello from a loaded program
+program print_plain exited
+scratch>
+```
 
-The base was derived from `../week-05/solution/`. It retains the Cortex-M3
-startup and exception code, UART and SysTick drivers, MPU support, preemptive
-round-robin scheduler, fault and scheduler tracing support, system-call
-mechanism, and the small `printf` library. Tasks still run unprivileged on the
-process stack (PSP), and the kernel still runs privileged on the main stack.
+## 1. Prerequisites
 
-The week-05 teaching demos were removed. In particular, `task_a.c`,
-`task_b.c`, their static task partitions, and the `DEMO=...` Makefile modes are
-not part of this base. The task table contains the idle task plus inactive shell
-and program entries; no entry contains loader code. Consequently, an untouched base prints the
-kernel and scheduler banners and then remains in the idle task; it has no shell
-prompt and cannot list or run programs.
+| Tool | Version used |
+|---|---|
+| `arm-none-eabi-gcc` (Arm GNU Toolchain) | 15.3.Rel1 |
+| `qemu-system-arm` | 8.2.2 |
+| `python3` (standard library only) | 3.12 |
+| GNU `make` | 4.3 |
 
-## Memory map added for the project
+`arm-none-eabi-gcc` and `qemu-system-arm` must be on the `PATH`. The project was
+developed on Ubuntu under WSL2 and tested in QEMU only, not on real hardware.
 
-The complete linker layout is in `scripts/mps2_m3.ld`. The relevant fixed
-regions are:
+## 2. Build and run
 
-| Address range | Size | Purpose |
+Run all commands from the repository root.
+
+| Command | Result |
+|---|---|
+| `make` | the kernel `build/scratch-os.axf` (and `build/output.map`), the programs, and the image `build/fs.img` |
+| `make programs` | one ELF per program, `build/programs/<name>.elf` |
+| `make image` | the same as `make` |
+| `make run` | builds what is missing or out of date, then boots the kernel in QEMU with `build/fs.img` |
+| `make debug` | like `make run`, but paused, with a GDB server on port 1234 |
+| `make test` | runs the official test suite (section 3) |
+| `make clean` | removes `build/` |
+
+To build and start the system:
+
+```bash
+make run
+```
+
+Stop QEMU with `Ctrl-C`.
+
+The programs are linked with `--no-warn-rwx-segments`. Code and data are in one
+ELF segment, so the linker would warn that it is read/write/execute. The
+protection is set by the MPU when the program is loaded (section 5), not by the
+ELF segment.
+
+### Shell commands
+
+| Command | Meaning |
+|---|---|
+| `help` | list the commands |
+| `ls` | list the programs in the image |
+| `run <name>` | load a program, run it and wait until it ends |
+
+## 3. Test
+
+The official test kit is in [test-kit/](test-kit/). To run it:
+
+```bash
+make test
+```
+
+Expected last line: `SUMMARY suite=big passed=14 failed=0 total=14`.
+
+The tests need their own image, which also contains broken files. `make test`
+builds the kernel and the programs, makes that image with
+`test-kit/big/generate_fixtures.py` in `build/test-kit/big/fs.img`, and runs
+`test-kit/run_tests.py --suite big` on it. `print_plain` is passed first,
+because the generator makes the broken files (`bad_magic`, `bad_header`,
+`too_large`, `bad_reloc`, `bad_rel_type`, `truncated_elf`) from it.
+
+## 4. Design
+
+```text
+on the PC:    programs/*.c --(Makefile, programs.ld)--> *.elf
+              *.elf --(tools/mkimage.py)--> build/fs.img
+
+on the board: QEMU places fs.img in FLASH at 0x00200000
+              shell --svc 11..14--> kernel --> image lookup --> loader --> new task
+```
+
+### Files
+
+| File | Role |
+|---|---|
+| `src/shell.c` | the shell task |
+| `kernel/syscall.c` | system calls 11 to 13 and the ELF loader (`load_elf`) |
+| `kernel/image.c`, `image.h` | checks and searches the image |
+| `kernel/mpu.c`, `mpu.h` | memory protection |
+| `programs/start.c`, `programs.ld` | program startup code and linker script |
+| `programs/*.c` (other than `start.c`) | the programs (sources from the test kit) |
+| `tools/mkimage.py` | host tool that builds the image |
+
+### Memory map
+
+| Address range | Size | Use |
 |---|---:|---|
-| `0x00000000` onward | within 4 MiB FLASH | Statically linked kernel image |
-| `0x00200000` onward | image-dependent | Read-only `build/fs.img`, loaded by QEMU |
-| `0x20000000`-`0x20000fff` | 4 KiB | Reserved static shell-task partition |
-| `0x20001000`-`0x20001fff` | 4 KiB | Static idle-task partition |
-| `0x20002000`-`0x20002fff` | 4 KiB | Program slot 0 |
-| `0x20003000`-`0x20003fff` | 4 KiB | Program slot 1 |
-| `0x20004000`-`0x20004fff` | 4 KiB | Program slot 2 |
-| `0x20005000`-`0x20005fff` | 4 KiB | Program slot 3 |
+| `0x00000000` | in 4 MiB FLASH | kernel and shell code |
+| `0x00200000` | up to 2 MiB | the image, `fs.img` |
+| `0x20000000`-`0x20000fff` | 4 KiB | shell stack and data |
+| `0x20001000`-`0x20001fff` | 4 KiB | idle task |
+| `0x20002000`-`0x20005fff` | 4 x 4 KiB | program slots 0 to 3 |
 
-The four program slots form one statically reserved pool from `0x20002000` to
-`0x20005fff`. Each slot is 4 KiB and starts on a 4 KiB boundary, as required
-for one MPU region. Loaded code, data, and stack must share that slot. The
-linker reserves and exports the future shell partition even though the base has
-no shell implementation. It also exports the pool, per-slot, size, count, and
-image-address symbols; a successful build records their resolved values in
-`build/output.map`.
+In a slot, code, data and BSS use the lower 3072 bytes. The stack uses the upper
+1024 bytes and grows down.
 
-The image address `0x00200000` is also set as `IMAGE_ADDR` in `Makefile`.
-QEMU places the image there with its generic loader; the base contains no
-FLASH-storage driver and does not currently inspect the image.
+### Building a program
 
-## Build targets
+Each `programs/<name>.c` becomes its own freestanding ELF:
 
-Run these commands from this directory. They require the ARM bare-metal GCC
-toolchain and QEMU's ARM system emulator.
+- it has its own copy of `start.c`, `lib/printf.c`, `lib/format.c` and
+  `lib/syscalls.s`, so it shares no code with the kernel;
+- it is linked at address 0 with `--emit-relocs`, so the ELF keeps the
+  relocation records the loader needs;
+- `_start` calls `main()` and then `sys_exit()`, so returning from `main` ends
+  the program like `sys_exit()`;
+- `.data` starts on a 512-byte boundary, so code and data can be protected
+  separately.
 
-- `make` builds the kernel as `build/scratch-os.axf` and writes
-  `build/output.map`. It does not build the file-system image.
-- `make run` builds the kernel and ensures that `build/fs.img` exists, then
-  starts QEMU `mps2-an385`. QEMU loads `build/fs.img` at `0x00200000` with
-  `-device loader`. Stop QEMU with `Ctrl-C`.
-- If no image exists, the file target for `build/fs.img` writes a small raw
-  placeholder containing `SCRATCH-OS-PROJECT-IMAGE`. This only lets the
-  untouched base exercise the QEMU image-loading path. It is not the specified
-  project image format and contains no programs.
-- `make image` first builds the kernel, then expects your student-created
-  `tools/mkimage.py`. It runs
-  `python3 tools/mkimage.py --output build/fs.img programs`. Until you create
-  that tool, the target exits with status 2 and prints
-  `make image: implement tools/mkimage.py first`. The `programs/` directory is
-  present as the input location, but no program build pipeline is supplied.
-- `make test` is intentionally unavailable at this stage. It prints that the
-  common project test kit is not implemented and exits with status 2. The
-  target will be wired to the published kit later; do not treat its current
-  failure as a test result.
-- `make clean` removes the generated `build/` directory, including the kernel,
-  map, and image. A later `make run` therefore creates the placeholder image
-  again unless you have already generated a real image.
+To add a program, create `programs/<name>.c` with a `main()` and run
+`make image`. The name has 1 to 15 characters from `A-Z a-z 0-9 _ -`.
 
-`make run` does not call `make image`: it uses the existing `build/fs.img`, or
-creates the placeholder when that file is absent. After implementing the host
-tool, use `make image` to replace the placeholder before running the loader.
+### Image format (IMG1) and host tool
 
-## System-call contract stubs
+The format is the one in `assignment.md` 6.1: a 20-byte header (magic `IMG1`,
+version 1, image size, count, directory offset), one 24-byte directory entry per
+program (16-byte name, offset, size), then the files. All numbers are 32-bit
+little-endian. In the Big version the files are the ELFs, unchanged.
 
-`lib/syscalls.h` reserves numbers and declares user-facing functions for the
-four loader operations:
+```text
+python3 tools/mkimage.py image OUTPUT NAME=PROGRAM.elf [NAME=PROGRAM.elf ...]
+```
 
-| Number | Stub | Intended operation |
-|---:|---|---|
-| 11 | `sys_image_count()` | Get the number of image directory entries |
-| 12 | `sys_image_name()` | Copy one entry's name |
-| 13 | `sys_program_run()` | Load and start a named program |
-| 14 | `sys_program_wait()` | Wait for a loaded task to finish |
+The tool puts the directory at byte 20 and keeps the files in command-line order,
+each starting at a multiple of 4. It refuses bad or duplicate names, unreadable
+files, files under 40 bytes, more than 32 files, an image over 2 MiB and an
+output it cannot write. It then prints `mkimage.py: error: ...` and exits with
+status 2.
 
-The matching `svc` stubs exist in `lib/syscalls.s`. The supplied wait handler is
-wired to the task scaffold, but there is no program that it can wait for in the
-untouched base. Image count/name and program run remain unimplemented and
-return `-1`. Nothing in these stubs finds, validates, copies or starts a program.
+The kernel reads the image where it is and never copies it. It checks the header
+and the whole directory every time it looks something up.
 
-## Given run-time scaffold
+### Loading a program (system call 13)
 
-`kernel/task.c`, `kernel/task.h`, `kernel/faults.c` and
-`kernel/fault_entry.s` provide the project-neutral machinery that teams use
-rather than rewrite: four inactive program TCBs, generation-tagged ids,
-waiter/completion bookkeeping, initial exception frames, return/exit/fault
-completion, and safe loaded-task fault classification. The weak
-`task_project_configure()` hook leaves the shell absent until student shell code
-configures it with `task_configure_shell()`.
+1. Check the name pointer: inside the caller's partition or FLASH, with a NUL
+   within 16 bytes.
+2. Check the image and find the name.
+3. Take the first free slot, in the order 0, 1, 2, 3.
+4. Check the whole ELF before writing anything to the slot:
+   - 32-bit little-endian ARM executable, all tables inside the file;
+   - loadable segments inside the file and inside 3072 bytes, starting at
+     address 0, not overlapping;
+   - no dynamic linking (`PT_DYNAMIC`, `PT_INTERP` or `SHT_DYNAMIC`);
+   - no `RELA`; in loaded sections only `R_ARM_ABS32`, `R_ARM_THM_CALL` and
+     `R_ARM_THM_JUMP24` (any other type prints
+     `loader: unsupported relocation type <type>`), each with a defined symbol
+     from a real symbol table and a site inside its own section; no
+     `R_ARM_ABS32` site twice;
+   - every loaded section lies inside a loadable segment;
+   - code and data can be protected separately, and the entry point is a Thumb
+     address inside the code and inside a loadable segment.
+5. Zero the 3072-byte program area, copy the segments, and add the slot address
+   to every `R_ARM_ABS32` word.
+6. Create the task with `task_program_create()` and record the size of its code
+   for the MPU.
 
-After validating, copying, zeroing and relocating a file, loader code calls
-`task_program_create(slot, name, entry, stack_top, executable)` to attach the validated
-entry to the supplied lifecycle. Loader code still owns slot selection,
-failed-load non-reservation, entry/stack integration, and the MPU policy used
-when that TCB is scheduled. The scaffold reclaims a successfully created task
-on return, `exit`, or a recoverable fault and wakes matching waiters.
+The call returns the task id, or -1 (bad name pointer or image), -2 (not found),
+-3 (no free slot) or -4 (bad program file).
 
-## What your team builds
+## 5. Memory protection (MPU)
 
-Your team extends this base into a system that can find and validate programs in
-a read-only image, copy and relocate a named program into a free slot, install
-its validated entry through the supplied task hook, and set the slot's MPU
-permissions. You also add the static shell through the supplied configuration
-hook and the kernel handlers behind image count/name and program run. Correct
-integration leaves failed loads free and lets the supplied lifecycle reclaim a
-started slot when it returns, exits, or faults.
+| Region | Covers | Unprivileged access |
+|---|---|---|
+| 0 | FLASH, 4 MiB (from the base) | read, execute |
+| 1 | the partition of the running task | read, write, no execute |
+| 2 | loaded programs only: the code at the start of the slot | read, execute, no write |
 
-On the host side, your team supplies `tools/mkimage.py` to create
-`build/fs.img` from program inputs in `programs/`. You also supply the missing
-start-up and linker support needed to build loadable programs separately from
-the kernel. Follow the assignment for the exact image layout, shell behaviour,
-error handling, and the requirements of your team's project version; this
-base does not implement or replace that contract.
+Where regions overlap, the higher number wins, so a program's code is read-only
+and everything else in its slot is never executable (W^X). Region 2 is off for
+the shell and the idle task. Only the kernel keeps the default memory map
+(`PRIVDEFENA`), so a program cannot reach other slots, kernel RAM or
+peripherals.
+
+An MPU region has a power-of-two size. Region 2 is the smallest such region (at
+least 256 bytes) that holds the code, and its unused eighths are switched off
+(sub-region disable). The code size is therefore rounded up to 32 to 512 bytes,
+which is why `.data` is aligned to 512 bytes (`mpu_code_size` in
+`kernel/mpu.c`). The regions are rewritten at every task switch.
+
+The kernel also checks the pointers given to system calls. It reads only from
+the caller's partition or FLASH. It writes (system calls 8 and 12) only into the
+writable part of the caller's partition, never into its code, so a program
+cannot change its own code through the kernel.
+
+## 6. Use of the given life-cycle code
+
+- The shell is configured by `task_project_configure()` in `src/shell.c`, which
+  calls `task_configure_shell()` with the linker symbols of the shell partition.
+- The loader calls `task_program_create()` only after a program has been loaded
+  completely. A failed load changes no slot.
+- The shell waits with system call 14. Return, `sys_exit()` and recoverable
+  faults are handled by the given code, which frees the slot and wakes the
+  waiting tasks.
+
+Changes to the given code, as allowed for the Big version:
+
+| File | Change |
+|---|---|
+| `kernel/task.h` | new field `code_size` in the task record |
+| `kernel/task.c` | the two MPU calls pass `code_size` |
+| `kernel/mpu.c`, `mpu.h`, `include/cmsdk.h` | region 2 for the code |
+| `kernel/syscall.c` | system calls 11 to 13 added; system call 8 now refuses an address inside program code |
+
+The fault handling, the exception entry code, the linker script of the kernel,
+the drivers and `lib/` are unchanged.
+
+## 7. Known limits
+
+- A program's code, data and BSS must fit in 3072 bytes. This includes up to
+  511 bytes of padding between code and data.
+- **Stack overflow stops the system.** There is no guard between the stack and
+  the data: a stack deeper than its area first overwrites the program's own
+  data. When it reaches the read-only code, the processor cannot save the
+  exception frame, and the kernel prints `MemManage: unrecoverable` and halts.
+  The assignment requires such stacking faults to be unrecoverable. Other slots
+  are never touched.
+- Only the three relocation types listed above are supported, and a program ELF
+  must have section headers (the code is found from the section flags).
+- At most 32 programs and 2 MiB. The programs are built with debug information,
+  about 40 KB each in the image.
+- The public test `wx_write_code` expects `main` at 0x280 bytes into the slot.
+  This depends on the link order in the `Makefile` (`start.o`, `format.o`,
+  program, `printf.o`, `syscalls.o`) and on the size of `start.c` and
+  `lib/format.c` with this compiler. Changing any of these can make the test
+  fail.
+- The shell polls the UART, so the processor does not sleep at the prompt.
+- There is no line editing (not required). A line stores at most 31 characters.
+
+## 8. Demo procedure
+
+The test image from section 3 contains both good and broken programs, so it
+shows everything. First run `make test` (section 3), which makes that image,
+then start QEMU with it:
+
+```bash
+make test
+```
+
+```bash
+make run IMAGE=build/test-kit/big/fs.img
+```
+
+| Step | Type at the prompt | What it shows |
+|---|---|---|
+| 1 | `help`, then `ls` | the shell and the 15 files in the image |
+| 2 | `run print_plain` | normal loading, in slot 0 |
+| 3 | `run nonzero_slot` | relocation in another slot: it starts `thumb_ptr` in slot 1 |
+| 4 | `run global_state` | data, BSS and constants are correct after relocation |
+| 5 | `run bad_magic`, `run truncated_elf`, `run bad_rel_type` | bad input is refused and the shell keeps working |
+| 6 | `run kernel_store` | fault recovery: the program is stopped, the slot freed |
+| 7 | `run wx_write_code`, `run wx_exec_data` | W^X: code cannot be written, data cannot be run |
+| 8 | `run print_plain` | the system still works |
+
+Expected output of the important steps (task ids depend on what was run before;
+these are for the order above):
+
+```text
+scratch> run nonzero_slot
+loader: nonzero_slot slot=0 base=0x20002000 id=8
+nonzero_slot: starting thumb_ptr
+loader: thumb_ptr slot=1 base=0x20003000 id=5
+thumb_function_pointer: thumb=1 result=42
+program thumb_ptr exited
+nonzero_slot: child status=0
+program nonzero_slot exited
+scratch> run bad_rel_type
+loader: unsupported relocation type 3
+error: program cannot be loaded
+scratch> run kernel_store
+loader: kernel_store slot=0 base=0x20002000 id=16
+kernel_store: writing 0x20000000
+MemManage in loaded program: CFSR=0x82 address=0x20000000
+program kernel_store faulted
+scratch> run wx_write_code
+loader: wx_write_code slot=0 base=0x20002000 id=20
+wx_write_code: storing into code
+MemManage in loaded program: CFSR=0x82 address=0x20002280
+program wx_write_code faulted
+scratch> run wx_exec_data
+loader: wx_exec_data slot=0 base=0x20002000 id=24
+wx_exec_data: jumping into data
+MemManage in loaded program: CFSR=0x1
+program wx_exec_data faulted
+```

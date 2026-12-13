@@ -280,6 +280,10 @@ extern uint32_t __program_slots_start[];
 #define ET_EXEC         2
 #define EM_ARM          40
 #define PT_LOAD         1
+#define PT_DYNAMIC      2
+#define PT_INTERP       3
+#define SHT_SYMTAB      2
+#define SHT_DYNAMIC     6
 #define SHT_NOBITS      8
 #define SHT_REL         9
 #define SHT_RELA        4
@@ -360,6 +364,24 @@ static int fits( uint32_t off, uint32_t len, uint32_t limit )
     return off <= limit && len <= limit - off;
 }
 
+/* The PT_LOAD segment that holds all of [addr, addr + len), or 0 if there
+ * is none. With file_backed != 0 the range must lie in the part of the
+ * segment that has content in the file (p_filesz), not in its BSS;
+ * otherwise anywhere in the segment's memory (p_memsz). */
+static const struct elf32_phdr *find_pt_load( const struct elf32_phdr *ph, uint16_t phnum,
+                                              uint32_t addr, uint32_t len, int file_backed )
+{
+    for ( uint16_t p = 0; p < phnum; p++ )
+    {
+        if ( ph[p].p_type != PT_LOAD )
+            continue;
+        uint32_t seg_size = file_backed ? ph[p].p_filesz : ph[p].p_memsz;
+        if ( addr >= ph[p].p_vaddr && fits( addr - ph[p].p_vaddr, len, seg_size ) )
+            return &ph[p];
+    }
+    return 0;
+}
+
 /* Load a program from a validated image entry into a given slot.
  * Returns a task id >= 0 on success, or -4 on any file / format error.
  * NOTE (R9): All checks are performed in Phase 1 BEFORE modifying any byte
@@ -418,6 +440,8 @@ static int load_elf( const struct image_entry *e, unsigned slot )
 
     for ( uint16_t i = 0; i < eh->e_phnum; i++ )
     {
+        if ( ph[i].p_type == PT_DYNAMIC || ph[i].p_type == PT_INTERP )
+            return -4;
         if ( ph[i].p_type != PT_LOAD )
             continue;
         has_load = 1;
@@ -477,7 +501,7 @@ static int load_elf( const struct image_entry *e, unsigned slot )
                 return -4;
         }
 
-        if ( sh[i].sh_type == SHT_RELA )
+        if ( sh[i].sh_type == SHT_RELA || sh[i].sh_type == SHT_DYNAMIC )
             return -4;  /* RELA not accepted (6.3) */
 
         if ( sh[i].sh_type != SHT_REL )
@@ -500,7 +524,8 @@ static int load_elf( const struct image_entry *e, unsigned slot )
         if ( symtab_idx >= shnum )
             return -4;
         const struct elf32_shdr *sym_sh = &sh[symtab_idx];
-        if ( sym_sh->sh_entsize != 16 || ( sym_sh->sh_size % 16 ) != 0 )
+        if ( sym_sh->sh_type != SHT_SYMTAB
+             || sym_sh->sh_entsize != 16 || ( sym_sh->sh_size % 16 ) != 0 )
             return -4;
         if ( !fits( sym_sh->sh_offset, sym_sh->sh_size, file_size ) )
             return -4;
@@ -550,49 +575,49 @@ static int load_elf( const struct image_entry *e, unsigned slot )
                     return -4;
 
                 /* Must lie inside a file-backed PT_LOAD segment (not in BSS). */
-                int in_file = 0;
-                uint32_t file_off = 0;
-                for ( uint16_t p = 0; p < eh->e_phnum; p++ )
-                {
-                    if ( ph[p].p_type != PT_LOAD )
-                        continue;
-                    if ( site >= ph[p].p_vaddr && site + 4 <= ph[p].p_vaddr + ph[p].p_filesz )
-                    {
-                        in_file = 1;
-                        file_off = ph[p].p_offset + ( site - ph[p].p_vaddr );
-                        break;
-                    }
-                }
-                if ( !in_file )
+                const struct elf32_phdr *seg = find_pt_load( ph, eh->e_phnum, site, 4, 1 );
+                if ( !seg )
                     return -4;
 
                 /* Check original word + base does not overflow 32 bits. */
-                const uint8_t *w = file + file_off;
+                const uint8_t *w = file + seg->p_offset + ( site - seg->p_vaddr );
                 uint32_t orig = ( uint32_t ) w[0]
                               | ( ( uint32_t ) w[1] << 8 )
                               | ( ( uint32_t ) w[2] << 16 )
                               | ( ( uint32_t ) w[3] << 24 );
                 if ( orig + base < orig )
                     return -4;
+
+                /* Reject duplicate R_ARM_ABS32 targeting the same site. */
+                for ( uint32_t prev_r = 0; prev_r < r; prev_r++ )
+                {
+                    if ( ELF32_R_TYPE( rels[prev_r].r_info ) == R_ARM_ABS32
+                         && rels[prev_r].r_offset == site )
+                        return -4;
+                }
+                for ( uint16_t prev_s = 0; prev_s < i; prev_s++ )
+                {
+                    if ( sh[prev_s].sh_type != SHT_REL )
+                        continue;
+                    uint32_t prev_target = sh[prev_s].sh_info;
+                    if ( ( sh[prev_target].sh_flags & SHF_ALLOC ) == 0 )
+                        continue;
+                    uint32_t prev_count = sh[prev_s].sh_size / 8;
+                    const struct elf32_rel *prev_rels =
+                        ( const struct elf32_rel * ) ( file + sh[prev_s].sh_offset );
+                    for ( uint32_t prev_r = 0; prev_r < prev_count; prev_r++ )
+                    {
+                        if ( ELF32_R_TYPE( prev_rels[prev_r].r_info ) == R_ARM_ABS32
+                             && prev_rels[prev_r].r_offset == site )
+                            return -4;
+                    }
+                }
             }
             else if ( r_type == R_ARM_THM_CALL || r_type == R_ARM_THM_JUMP24 )
             {
                 /* Must be halfword-aligned and inside file-backed segment. */
-                if ( ( site & 1 ) != 0 || !fits( site, 4, load_end_mem ) )
-                    return -4;
-
-                int in_file = 0;
-                for ( uint16_t p = 0; p < eh->e_phnum; p++ )
-                {
-                    if ( ph[p].p_type != PT_LOAD )
-                        continue;
-                    if ( site >= ph[p].p_vaddr && site + 4 <= ph[p].p_vaddr + ph[p].p_filesz )
-                    {
-                        in_file = 1;
-                        break;
-                    }
-                }
-                if ( !in_file )
+                if ( ( site & 1 ) != 0 || !fits( site, 4, load_end_mem )
+                     || !find_pt_load( ph, eh->e_phnum, site, 4, 1 ) )
                     return -4;
             }
         }
@@ -611,6 +636,9 @@ static int load_elf( const struct image_entry *e, unsigned slot )
         if ( ( flags & SHF_ALLOC ) == 0 || sh[i].sh_size == 0 )
             continue;
         if ( !fits( sh[i].sh_addr, sh[i].sh_size, SLOT_CODE ) )
+            return -4;
+        if ( !find_pt_load( ph, eh->e_phnum, sh[i].sh_addr, sh[i].sh_size,
+                          sh[i].sh_type != SHT_NOBITS ) )
             return -4;
         if ( ( flags & SHF_EXECINSTR ) && ( flags & SHF_WRITE ) )
             return -4;  /* writable and executable at once */
@@ -640,7 +668,7 @@ static int load_elf( const struct image_entry *e, unsigned slot )
              && ( entry_raw & ~1u ) - sh[i].sh_addr <= sh[i].sh_size - 2 )
             entry_in_code = 1;
     }
-    if ( !entry_in_code )
+    if ( !entry_in_code || !find_pt_load( ph, eh->e_phnum, entry_raw & ~1u, 2, 1 ) )
         return -4;
 
     /* ================================================================ */

@@ -80,8 +80,8 @@ QEMU += -device loader,file=$(IMAGE),addr=$(IMAGE_ADDR),force-raw=on
 # These targets are command names, not files on disk.
 .PHONY: all clean image run debug run-trace test programs
 
-# Default goal: build the image.
-all: $(BIN)
+# Default goal: build the kernel and the packed program image.
+all: $(BIN) $(IMAGE)
 
 # Compile one .c file to a .o file, creating its build folder first.
 $(BUILD_DIR)/%.o: %.c
@@ -100,12 +100,6 @@ $(BUILD_DIR)/%.o: %.s
 $(BIN): $(OBJECTS) scripts/mps2_m3.ld
 	$(CC) $(CFLAGS) $(LDFLAGS) $(OBJECTS) -o $(BIN)
 
-# Temporary valid raw image for QEMU's generic loader. The project packer
-# will replace this recipe once the image format contract is implemented.
-$(IMAGE):
-	@mkdir -p $(dir $@)
-	@printf 'SCRATCH-OS-PROJECT-IMAGE\n' > $@
-
 # --- Loadable programs (R1) ------------------------------------------
 # Each programs/*.c (other than start.c, its entry point) becomes its
 # own freestanding ELF, linked at address 0 by programs/programs.ld,
@@ -116,7 +110,11 @@ $(IMAGE):
 PROGRAM_LD := $(PROGRAM_DIR)/programs.ld
 PROGRAM_CFLAGS := -mthumb -mcpu=cortex-m3 -nostartfiles -ffreestanding -std=gnu17
 PROGRAM_CFLAGS += -Iinclude -I. -fno-builtin -Wall -Wextra -O0 -g3
-PROGRAM_LDFLAGS := -T $(PROGRAM_LD) -Wl,--emit-relocs -nostdlib -lgcc
+# --no-warn-rwx-segments: programs.ld puts code and data in one PT_LOAD
+# segment, so the linker warns it is read/write/execute. The kernel MPU
+# still gives code read + execute and data read + write (B2), and the
+# flag changes no byte of the ELF, so main() stays where it is.
+PROGRAM_LDFLAGS := -T $(PROGRAM_LD) -Wl,--emit-relocs -Wl,--no-warn-rwx-segments -nostdlib -lgcc
 
 # Runtime files every program links in, compiled once and reused. The
 # link order is start.o, format.o, the program, printf.o, syscalls.o. It
@@ -169,13 +167,14 @@ programs: $(PROGRAM_ELFS)
 # host-tool contract from assignment.md 6.3 (big version): one `image`
 # command, explicit NAME=PROGRAM.elf arguments, ELFs copied unchanged.
 # NAME is each ELF's own basename, e.g. build/programs/print_plain.elf
-# becomes print_plain=build/programs/print_plain.elf. This replaces the
-# $(IMAGE) placeholder rule above, which `run`/`debug` still fall back to
-# when `image` has never been run (an untouched base has no programs yet).
-image: $(BIN) $(PROGRAM_ELFS)
-	@test -f $(IMAGE_TOOL) || { printf '%s\n' 'make image: implement tools/mkimage.py first'; exit 2; }
-	@mkdir -p $(dir $(IMAGE))
-	python3 $(IMAGE_TOOL) image $(IMAGE) $(foreach e,$(PROGRAM_ELFS),$(basename $(notdir $(e)))=$(e))
+# becomes print_plain=build/programs/print_plain.elf. The target is
+# written as build/fs.img, not $(IMAGE): `make run IMAGE=build/test/fs.img`
+# (the demo) must use the test-kit image as it is, never repack it.
+$(BUILD_DIR)/fs.img: $(PROGRAM_ELFS) $(IMAGE_TOOL)
+	@mkdir -p $(dir $@)
+	python3 $(IMAGE_TOOL) image $@ $(foreach e,$(PROGRAM_ELFS),$(basename $(notdir $(e)))=$(e))
+
+image: $(BIN) $(IMAGE)
 
 # Build, load the image at its fixed FLASH address, then run in QEMU.
 run: $(BIN) $(IMAGE)
@@ -198,11 +197,23 @@ debug: $(BIN) $(IMAGE)
 run-trace: $(BIN) $(IMAGE)
 	$(QEMU) -d unimp
 
-# Task 5.2 will publish the common test kit. Do not report a false pass
-# while that suite is intentionally absent.
-test:
-	@printf '%s\n' 'make test: unavailable until the common project test kit is implemented (OpenSpec task 5.2).'
-	@exit 2
+# Run the official big-version test suite (test-kit/README.md): build the
+# fixture image from our programs plus the kit's broken files, then run
+# every test against the kernel. print_plain must be the first program.
+TEST_KIT_DIR ?= test-kit
+TEST_IMAGE := $(BUILD_DIR)/test-kit/big/fs.img
+
+test: $(BIN) $(PROGRAM_ELFS)
+	@if [ ! -f "$(TEST_KIT_DIR)/run_tests.py" ]; then \
+		printf '%s\n' 'make test: place the published test-kit/ directory here to run the suite.'; \
+		exit 2; \
+	fi
+	python3 $(TEST_KIT_DIR)/big/generate_fixtures.py \
+		--output-dir $(BUILD_DIR)/test-kit/big/files \
+		--image $(TEST_IMAGE) \
+		print_plain=$(BUILD_DIR)/programs/print_plain.elf \
+		$(foreach e,$(filter-out $(BUILD_DIR)/programs/print_plain.elf,$(PROGRAM_ELFS)),$(basename $(notdir $(e)))=$(e))
+	python3 $(TEST_KIT_DIR)/run_tests.py --suite big --kernel $(BIN) --image $(TEST_IMAGE)
 
 # Remove every generated file, demo and quantum builds included.
 clean:
