@@ -1,3 +1,5 @@
-build/
+build/*
+!build/scratch-os.axf
+!build/fs.img
 .vscode/
 local/
