@@ -39,6 +39,10 @@ Run all commands from the repository root.
 | `make test` | runs the official test suite (section 3) |
 | `make clean` | removes `build/` |
 
+`make` rebuilds what changed, including objects whose headers changed. After
+removing a program or changing build options (such as `QUANTUM`), run
+`make clean` first, so no old file stays in `build/` or in the image.
+
 To build and start the system:
 
 ```bash
@@ -69,6 +73,12 @@ make test
 ```
 
 Expected last line: `SUMMARY suite=big passed=14 failed=0 total=14`.
+
+Run it on Linux or WSL: `run_tests.py` reads QEMU's output with POSIX pipe
+polling, which does not work with Python on native Windows. The kit is the
+official one, updated after the 2026-11-11 announcement: `wx_write_code` accepts
+any even fault address inside slot 0, because that address depends on where the
+build places `main`.
 
 The tests need their own image, which also contains broken files. `make test`
 builds the kernel and the programs, makes that image with
@@ -143,10 +153,12 @@ The tool puts the directory at byte 20 and keeps the files in command-line order
 each starting at a multiple of 4. It refuses bad or duplicate names, unreadable
 files, files under 40 bytes, more than 32 files, an image over 2 MiB and an
 output it cannot write. It then prints `mkimage.py: error: ...` and exits with
-status 2.
+status 2. A name may start with `-` (for example `-demo=demo.elf`): every
+argument after `OUTPUT` is read as `NAME=FILE`.
 
-The kernel reads the image where it is and never copies it. It checks the header
-and the whole directory every time it looks something up.
+The kernel reads the image where it is and never copies it. The image is in
+FLASH and never changes, so the kernel checks the header and the whole directory
+once, the first time a system call needs it, and keeps the result.
 
 ### Loading a program (system call 13)
 
@@ -155,16 +167,19 @@ and the whole directory every time it looks something up.
 2. Check the image and find the name.
 3. Take the first free slot, in the order 0, 1, 2, 3.
 4. Check the whole ELF before writing anything to the slot:
-   - 32-bit little-endian ARM executable, all tables inside the file;
+   - 32-bit little-endian ARM executable, all tables inside the file and on a
+     4-byte boundary;
    - loadable segments inside the file and inside 3072 bytes, starting at
      address 0, not overlapping;
    - no dynamic linking (`PT_DYNAMIC`, `PT_INTERP` or `SHT_DYNAMIC`);
    - no `RELA`; in loaded sections only `R_ARM_ABS32`, `R_ARM_THM_CALL` and
      `R_ARM_THM_JUMP24` (any other type prints
-     `loader: unsupported relocation type <type>`), each with a defined symbol
-     from a real symbol table and a site inside its own section; no
-     `R_ARM_ABS32` site twice;
-   - every loaded section lies inside a loadable segment;
+     `loader: unsupported relocation type <type>`), each with a symbol defined
+     in a loaded section of a real symbol table and a site inside its own
+     section; branches only in code; no `R_ARM_ABS32` site twice;
+   - every loaded section lies inside a loadable segment, at the same file
+     position as the segment's copy of it, and BSS lies after the segment's
+     file content;
    - code and data can be protected separately, and the entry point is a Thumb
      address inside the code and inside a loadable segment.
 5. Zero the 3072-byte program area, copy the segments, and add the slot address
@@ -174,6 +189,13 @@ and the whole directory every time it looks something up.
 
 The call returns the task id, or -1 (bad name pointer or image), -2 (not found),
 -3 (no free slot) or -4 (bad program file).
+
+The checks do a bounded amount of work, whatever the counts in the file: a
+3072-entry table records which segment covers each byte of the program area
+(and finds overlapping segments while it is filled), and a 768-bit table marks
+the words already patched by an `R_ARM_ABS32`. No check searches all program
+headers for every record or compares records pairwise. The image is not copied
+and nothing is allocated at run time.
 
 ## 5. Memory protection (MPU)
 
@@ -198,7 +220,11 @@ which is why `.data` is aligned to 512 bytes (`mpu_code_size` in
 The kernel also checks the pointers given to system calls. It reads only from
 the caller's partition or FLASH. It writes (system calls 8 and 12) only into the
 writable part of the caller's partition, never into its code, so a program
-cannot change its own code through the kernel.
+cannot change its own code through the kernel. For a loaded program these two
+calls therefore return `-1` for a destination inside its code area, although that
+area is in its partition: the assignment's W^X rule says "a program cannot
+overwrite its own code" (section "Memory protection and W^X"), and a kernel write
+on the program's behalf would bypass the MPU.
 
 ## 6. Use of the given life-cycle code
 
@@ -226,21 +252,25 @@ the drivers and `lib/` are unchanged.
 
 - A program's code, data and BSS must fit in 3072 bytes. This includes up to
   511 bytes of padding between code and data.
-- **Stack overflow stops the system.** There is no guard between the stack and
-  the data: a stack deeper than its area first overwrites the program's own
-  data. When it reaches the read-only code, the processor cannot save the
-  exception frame, and the kernel prints `MemManage: unrecoverable` and halts.
-  The assignment requires such stacking faults to be unrecoverable. Other slots
-  are never touched.
+- The loader refuses a program whose writable sections (`.data`, `.bss`) start
+  inside the MPU code area, that is below the end of the code rounded up as in
+  section 5. Programs built with this `Makefile` meet this rule, because
+  `programs/programs.ld` starts `.data` on a 512-byte boundary. An ELF linked
+  without that alignment, with data right after the code, is refused with
+  `error: program cannot be loaded`: its code and data could not be protected
+  separately (B2).
+- **Stack overflow can stop the system.** The stack has 1024 bytes and no guard
+  below it: a deeper stack first overwrites the program's own data and BSS,
+  without any fault. A store that reaches the read-only code is a normal
+  recoverable MemManage fault. But if the processor cannot save the exception
+  frame there (a stacking fault), the given fault code prints
+  `<kind>: unrecoverable CFSR=... HFSR=...` and halts, as the assignment
+  requires for stacking faults. Which of the two happens depends on where and
+  when the stack crosses into the code. Other slots stay protected by the MPU.
 - Only the three relocation types listed above are supported, and a program ELF
   must have section headers (the code is found from the section flags).
 - At most 32 programs and 2 MiB. The programs are built with debug information,
   about 40 KB each in the image.
-- The public test `wx_write_code` expects `main` at 0x280 bytes into the slot.
-  This depends on the link order in the `Makefile` (`start.o`, `format.o`,
-  program, `printf.o`, `syscalls.o`) and on the size of `start.c` and
-  `lib/format.c` with this compiler. Changing any of these can make the test
-  fail.
 - The shell polls the UART, so the processor does not sleep at the prompt.
 - There is no line editing (not required). A line stores at most 31 characters.
 

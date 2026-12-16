@@ -3,6 +3,7 @@
  */
 #include <stdint.h>
 #include "kernel/image.h"
+#include "kernel/range.h"
 
 #define IMG1_MAGIC          0x31474d49u   /* "IMG1" little-endian (6.1) */
 #define IMG1_VERSION        1u
@@ -22,6 +23,8 @@
 #ifndef IMAGE_BASE
 extern const uint8_t __fs_image_start[];
 #define IMAGE_BASE __fs_image_start
+#else
+#define IMAGE_TEST_BUILD    /* host-side test: the image may change */
 #endif
 
 struct img1_header {
@@ -42,12 +45,6 @@ struct img1_dirent {
 _Static_assert( sizeof( struct img1_dirent ) == IMG1_ENTRY_SIZE,
                  "IMG1 directory entry must be exactly 24 bytes" );
 
-/* Is [p, p + len) fully inside [start, end)? Same overflow-safe shape as
- * kernel/syscall.c's in_range(): written so p + len can never wrap. */
-static int in_range( uint32_t p, uint32_t len, uint32_t start, uint32_t end )
-{
-    return p >= start && p <= end && len <= end - p;
-}
 
 /* 1..15 characters from A-Z a-z 0-9 _ -, NUL-terminated within the
  * 16-byte field (6.1). Bytes after the first NUL are not checked: the
@@ -146,10 +143,31 @@ static int parse( struct image_entry out[] )
 
 static struct image_entry entries[IMG1_MAX_FILES];
 
+/* The image is in FLASH and never changes while the kernel runs, so it
+ * is parsed once, on first use, and the result kept: `ls` and `run` then
+ * do not repeat the O(n^2) checks on every call. Only called from system
+ * calls, which never interrupt each other. The host-side test build
+ * (IMAGE_BASE defined by the test) changes its buffer between cases, so
+ * it still parses on every call. */
+#ifdef IMAGE_TEST_BUILD
 static int refresh( void )
 {
     return parse( entries );
 }
+#else
+static int refresh( void )
+{
+    static int parsed = 0;
+    static int count;   /* parse() result: 1..32, or -1 for no valid image */
+
+    if ( !parsed )
+    {
+        count = parse( entries );
+        parsed = 1;
+    }
+    return count;
+}
+#endif
 
 int image_valid( void )
 {

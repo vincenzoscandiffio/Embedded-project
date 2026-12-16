@@ -25,8 +25,24 @@ names to the shell.
 ## Build The Small-Suite Image
 
 Compile every source in `small/programs/`. Convert the resulting ELF files with
-your `tools/mkimage.py flat` command. The example below assumes the converted
-files are under `build/test-kit/flats/`:
+your `tools/mkimage.py flat` command.
+
+Each program has a name inside the image, and the suites send that name to the
+shell. Three names differ from the name of the source file, because an image
+name has at most 15 characters:
+
+| Source in `small/programs/` | Name in the image |
+|---|---|
+| `print_plain.c` | `print_plain` |
+| `globals_bss_const.c` | `global_state` |
+| `thumb_function_pointer.c` | `thumb_ptr` |
+| `nonzero_slot_relocation.c` | `nonzero_slot` |
+| `normal_return.c` | `normal_return` |
+| `explicit_exit.c` | `explicit_exit` |
+| `kernel_store.c` | `kernel_store` |
+
+The example below assumes the converted files are under `build/test-kit/flats/`
+and are named after the name in the image:
 
 ```sh
 python3 small/generate_fixtures.py \
@@ -45,10 +61,16 @@ The generator appends `bad_magic`, `bad_header`, `too_large`, and `bad_reloc`
 and writes one combined IMG1 image. Its arguments are `NAME=FILE`, so adapt only
 the file paths if your build uses another output layout.
 
+The generator is not your host tool. It takes SFT1 files that are already
+converted, because it adds its own damaged files to the image. The `image`
+command of your `tools/mkimage.py` takes ELF files instead.
+
 ## Build The Big-Suite Image
 
 Compile every source in `small/programs/` and `big/programs/` as unchanged ELF
-files satisfying the assignment ABI. The first argument must be `print_plain`;
+files satisfying the assignment ABI. Use the names of the table above for the
+common programs; `wx_write_code` and `wx_exec_data` keep the names of their
+source files. The first argument must be `print_plain`;
 the generator uses that valid ELF reproducibly as the basis for malformed ELF
 fixtures.
 
@@ -102,4 +124,8 @@ Configuration errors return 2, a test or QEMU failure returns 1, and a fully
 passing suite returns 0. Each result is `PASS <name>` or
 `FAIL <name>: <reason>`, followed by a deterministic summary. Comparison is
 exact after converting host CRLF to LF; spaces, prompts, addresses, ids, and
-all other bytes remain significant.
+all other bytes remain significant. The only exception is an expected
+transcript that declares `address_ranges`: there a placeholder such as
+`<CODE_ADDRESS>` accepts any 8-digit hex address in the stated range (used by
+`wx_write_code`, whose fault address depends on where your link order puts
+`main`).

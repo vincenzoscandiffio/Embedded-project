@@ -32,7 +32,11 @@ MAX_IMAGE_SIZE = 0x200000  # 2 MiB
 def build_parser():
     parser = argparse.ArgumentParser(prog="mkimage.py")
     sub = parser.add_subparsers(dest="command", required=True)
-    image = sub.add_parser("image", help="pack program files into an IMG1 image")
+    # prog= keeps every error line as "mkimage.py: error: ..." (6.3), also
+    # the ones argparse itself reports for the image command.
+    image = sub.add_parser(
+        "image", prog="mkimage.py", help="pack program files into an IMG1 image"
+    )
     image.add_argument("output", metavar="OUTPUT")
     image.add_argument("programs", metavar="NAME=FILE", nargs="+")
     return parser
@@ -41,8 +45,13 @@ def build_parser():
 def parse_entries(parser, raw_args):
     """Validate every NAME=FILE argument and read its file, in the given
     order (6.1: "keeps the files in the order given on the command line")."""
+    if len(raw_args) > MAX_FILES:
+        parser.error(f"too many programs: {len(raw_args)} (maximum {MAX_FILES})")
     entries = []
     seen = set()
+    # Image size so far, computed as pack_image lays it out, so an image
+    # over 2 MiB is refused as soon as it is known, before reading the rest.
+    pos = DIRECTORY_OFFSET + len(raw_args) * ENTRY_SIZE
     for raw in raw_args:
         name, sep, path = raw.partition("=")
         if not sep:
@@ -57,7 +66,7 @@ def parse_entries(parser, raw_args):
         seen.add(name)
         try:
             with open(path, "rb") as f:
-                data = f.read()
+                data = f.read(MAX_IMAGE_SIZE + 1)  # more can never fit
         except OSError as exc:
             parser.error(f"cannot read {path!r}: {exc.strerror}")
         if len(data) < MIN_FILE_SIZE:
@@ -65,9 +74,10 @@ def parse_entries(parser, raw_args):
                 f"{name!r}: {path!r} is {len(data)} bytes, "
                 f"minimum program file size is {MIN_FILE_SIZE}"
             )
+        pos += (-pos) % 4 + len(data)
+        if pos > MAX_IMAGE_SIZE:
+            parser.error(f"image is over {MAX_IMAGE_SIZE} bytes (2 MiB)")
         entries.append((name, data))
-    if len(entries) > MAX_FILES:
-        parser.error(f"too many programs: {len(entries)} (maximum {MAX_FILES})")
     return entries
 
 
@@ -102,12 +112,17 @@ def pack_image(entries):
 
 def main(argv=None):
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # A program name may start with "-" (6.1), and argparse would read
+    # "-demo=x.elf" as an option. After "image OUTPUT", every argument is a
+    # NAME=FILE, so put the "--" separator there ourselves.
+    if (len(argv) >= 3 and argv[0] == "image" and not argv[1].startswith("-")
+            and argv[2] != "--"):
+        argv.insert(2, "--")
     args = parser.parse_args(argv)
 
     entries = parse_entries(parser, args.programs)
     image, image_size = pack_image(entries)
-    if image_size > MAX_IMAGE_SIZE:
-        parser.error(f"image is {image_size} bytes, maximum is {MAX_IMAGE_SIZE} (2 MiB)")
 
     try:
         with open(args.output, "wb") as f:

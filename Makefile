@@ -61,15 +61,22 @@ CFLAGS += -O0 -g3
 # Pass the quantum to the C code: -DQUANTUM=5 defines QUANTUM as 5,
 # as if kernel/task.h had `#define QUANTUM 5`.
 CFLAGS += -DQUANTUM=$(QUANTUM)
+# -MMD -MP: next to each .o, also write a .d file listing the headers it
+# includes (included at the end of this file), so editing a header
+# rebuilds every object that uses it. No byte of the code changes.
+CFLAGS += -MMD -MP
 
 # Use our linker script instead of the toolchain's default.
 LDFLAGS := -T scripts/mps2_m3.ld
 # Also write a map file: it shows which symbol landed at which address.
 LDFLAGS += -Xlinker -Map=$(BUILD_DIR)/output.map
 # -nostdlib: do not link a C library or its startup code.
+LDFLAGS += -nostdlib
 # -lgcc: still link libgcc, the small compiler helper library (for
-# example software integer division, which the compiler may use alone).
-LDFLAGS += -nostdlib -lgcc
+# example 64-bit division, which the compiler may call on its own). It
+# goes AFTER the objects on the link line: the linker takes from a
+# library only the helpers that objects before it still need.
+LDLIBS := -lgcc
 
 # The command line that starts QEMU: the MPS2-AN385 board, no monitor
 # console, no window, UART0 connected to this terminal, our image as
@@ -98,7 +105,7 @@ $(BUILD_DIR)/%.o: %.s
 # Link every object file into the final image. The linker script is a
 # prerequisite too, so editing it makes make link again.
 $(BIN): $(OBJECTS) scripts/mps2_m3.ld
-	$(CC) $(CFLAGS) $(LDFLAGS) $(OBJECTS) -o $(BIN)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(OBJECTS) $(LDLIBS) -o $(BIN)
 
 # --- Loadable programs (R1) ------------------------------------------
 # Each programs/*.c (other than start.c, its entry point) becomes its
@@ -109,20 +116,19 @@ $(BIN): $(OBJECTS) scripts/mps2_m3.ld
 # relocation records the loader (R6) will need at load time.
 PROGRAM_LD := $(PROGRAM_DIR)/programs.ld
 PROGRAM_CFLAGS := -mthumb -mcpu=cortex-m3 -nostartfiles -ffreestanding -std=gnu17
-PROGRAM_CFLAGS += -Iinclude -I. -fno-builtin -Wall -Wextra -O0 -g3
+PROGRAM_CFLAGS += -Iinclude -I. -fno-builtin -Wall -Wextra -O0 -g3 -MMD -MP
 # --no-warn-rwx-segments: programs.ld puts code and data in one PT_LOAD
 # segment, so the linker warns it is read/write/execute. The kernel MPU
 # still gives code read + execute and data read + write (B2), and the
 # flag changes no byte of the ELF, so main() stays where it is.
-PROGRAM_LDFLAGS := -T $(PROGRAM_LD) -Wl,--emit-relocs -Wl,--no-warn-rwx-segments -nostdlib -lgcc
+PROGRAM_LDFLAGS := -T $(PROGRAM_LD) -Wl,--emit-relocs -Wl,--no-warn-rwx-segments -nostdlib
 
 # Runtime files every program links in, compiled once and reused. The
-# link order is start.o, format.o, the program, printf.o, syscalls.o. It
-# fixes where main() lands in the slot, and the public test wx_write_code
-# (test-kit/big/expected/wx_write_code.json) prints the address of main:
-# 0x20002280, that is 0x280 bytes into slot 0, which is 12 (start.o) + 628
-# (format.o) bytes. Changing the order, or the size of start.c or
-# lib/format.c, moves main and makes that test fail.
+# link order is start.o, format.o, the program, printf.o, syscalls.o, so
+# main() of wx_write_code lands 0x280 bytes into the slot (12 bytes of
+# start.o + 628 of format.o), the address shown in the README demo. The
+# official test accepts any even address in slot 0 (announcement of
+# 2026-11-11), so the order is not required by the tests.
 PROGRAM_PRE_OBJS := $(BUILD_DIR)/programs/runtime/start.o \
                     $(BUILD_DIR)/programs/runtime/format.o
 PROGRAM_POST_OBJS := $(BUILD_DIR)/programs/runtime/printf.o \
@@ -157,7 +163,7 @@ $(BUILD_DIR)/programs/obj/%.o: $(PROGRAM_DIR)/%.c
 	$(CC) $(PROGRAM_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/programs/%.elf: $(BUILD_DIR)/programs/obj/%.o $(PROGRAM_RUNTIME_OBJS) $(PROGRAM_LD)
-	$(CC) $(PROGRAM_CFLAGS) $(PROGRAM_LDFLAGS) $(PROGRAM_PRE_OBJS) $< $(PROGRAM_POST_OBJS) -o $@
+	$(CC) $(PROGRAM_CFLAGS) $(PROGRAM_LDFLAGS) $(PROGRAM_PRE_OBJS) $< $(PROGRAM_POST_OBJS) $(LDLIBS) -o $@
 
 # Build every loadable program's ELF (R1), packed into a real IMG1 by
 # `image` below (R2).
@@ -218,3 +224,8 @@ test: $(BIN) $(PROGRAM_ELFS)
 # Remove every generated file, demo and quantum builds included.
 clean:
 	rm -rf build
+
+# Header dependencies written by -MMD (see CFLAGS). A missing .d file
+# (before the first build) is simply skipped.
+-include $(OBJECTS:.o=.d) $(PROGRAM_RUNTIME_OBJS:.o=.d) \
+         $(patsubst $(PROGRAM_DIR)/%.c,$(BUILD_DIR)/programs/obj/%.d,$(PROGRAM_SOURCES))

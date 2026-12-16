@@ -33,6 +33,7 @@
 #include "kernel/task.h"
 #include "kernel/trace.h"
 #include "kernel/image.h"
+#include "kernel/range.h"
 #include "kernel/kprintf.h"
 #include "kernel/mpu.h"
 
@@ -42,12 +43,6 @@
  * syscall_fn is the type "pointer to such a function". */
 typedef uint32_t ( *syscall_fn )( uint32_t a0, uint32_t a1, uint32_t a2 );
 
-/* Is [p, p + len) fully inside [start, end)?
- * Written as `len <= end - p` so that p + len can never wrap around. */
-static int in_range( uint32_t p, uint32_t len, uint32_t start, uint32_t end )
-{
-    return p >= start && p <= end && len <= end - p;
-}
 
 /* Is [p, p + len) inside the part of the caller's partition that it may
  * WRITE? For a loaded program that is the partition without the read-only
@@ -269,7 +264,6 @@ static uint32_t sys_image_name_impl( uint32_t a0, uint32_t a1, uint32_t a2 )
 /* Slot geometry, mirroring kernel/task.c. */
 #define SLOT_SIZE   4096u
 #define SLOT_CODE   3072u   /* max code + data + BSS */
-#define SLOT_STACK  1024u   /* stack at the top of the slot */
 
 extern uint32_t __program_slots_start[];
 
@@ -364,22 +358,36 @@ static int fits( uint32_t off, uint32_t len, uint32_t limit )
     return off <= limit && len <= limit - off;
 }
 
+/* Bounded work (efficiency): a crafted file may hold tens of thousands of
+ * program headers and relocation records, so no check may search all
+ * program headers for every record, or compare every record with every
+ * other one. Two small tables, rebuilt for every load, avoid that. Only
+ * load_elf uses them, inside system call 13, and system calls never
+ * interrupt each other.
+ *
+ * seg_of[b]: index of the PT_LOAD segment that covers byte b of the
+ * program area, or SEG_NONE. Loaded segments may not overlap, so a byte has
+ * at most one segment; filling the table also finds any overlap. */
+#define SEG_NONE 0xffffu    /* e_phnum <= 0xffff, so real indexes are lower */
+static uint16_t seg_of[SLOT_CODE];
+/* abs32_site[w]: bit set once an R_ARM_ABS32 record patches word w. */
+static uint32_t abs32_site[SLOT_CODE / 4 / 32];
+
 /* The PT_LOAD segment that holds all of [addr, addr + len), or 0 if there
  * is none. With file_backed != 0 the range must lie in the part of the
  * segment that has content in the file (p_filesz), not in its BSS;
- * otherwise anywhere in the segment's memory (p_memsz). */
-static const struct elf32_phdr *find_pt_load( const struct elf32_phdr *ph, uint16_t phnum,
+ * otherwise anywhere in the segment's memory (p_memsz). Uses seg_of, so it
+ * costs the same whatever the number of program headers. */
+static const struct elf32_phdr *find_pt_load( const struct elf32_phdr *ph,
                                               uint32_t addr, uint32_t len, int file_backed )
 {
-    for ( uint16_t p = 0; p < phnum; p++ )
-    {
-        if ( ph[p].p_type != PT_LOAD )
-            continue;
-        uint32_t seg_size = file_backed ? ph[p].p_filesz : ph[p].p_memsz;
-        if ( addr >= ph[p].p_vaddr && fits( addr - ph[p].p_vaddr, len, seg_size ) )
-            return &ph[p];
-    }
-    return 0;
+    if ( addr >= SLOT_CODE || seg_of[addr] == SEG_NONE )
+        return 0;
+    const struct elf32_phdr *seg = &ph[seg_of[addr]];
+    uint32_t seg_size = file_backed ? seg->p_filesz : seg->p_memsz;
+    if ( !fits( addr - seg->p_vaddr, len, seg_size ) )
+        return 0;
+    return seg;
 }
 
 /* Load a program from a validated image entry into a given slot.
@@ -414,8 +422,10 @@ static int load_elf( const struct image_entry *e, unsigned slot )
     if ( eh->e_ehsize != 52 )      return -4;
     if ( eh->e_phentsize != 32 )   return -4;
 
-    /* Program header table must be inside the file and after ELF header. */
-    if ( eh->e_phnum == 0 || eh->e_phoff < 52 )
+    /* Program header table must be inside the file and after ELF header.
+     * Every table we read through a struct pointer must start on a 4-byte
+     * boundary (the image puts each file on one), so the reads are aligned. */
+    if ( eh->e_phnum == 0 || eh->e_phoff < 52 || ( eh->e_phoff & 3u ) != 0 )
         return -4;
     if ( !fits( eh->e_phoff, ( uint32_t ) eh->e_phnum * 32, file_size ) )
         return -4;
@@ -424,7 +434,7 @@ static int load_elf( const struct image_entry *e, unsigned slot )
     uint16_t shnum = eh->e_shnum;
     if ( shnum > 0 )
     {
-        if ( eh->e_shentsize != 40 || eh->e_shoff < 52 )
+        if ( eh->e_shentsize != 40 || eh->e_shoff < 52 || ( eh->e_shoff & 3u ) != 0 )
             return -4;
         if ( !fits( eh->e_shoff, ( uint32_t ) shnum * 40, file_size ) )
             return -4;
@@ -469,23 +479,25 @@ static int load_elf( const struct image_entry *e, unsigned slot )
     if ( load_end_mem > SLOT_CODE )
         return -4;
 
-    /* Check that PT_LOAD segments do not overlap in memory. */
+    /* Record which segment covers each byte; PT_LOAD segments must not
+     * overlap in memory. Each byte is written at most once before an
+     * overlap is found, so this costs at most 3072 steps plus one per
+     * header. An empty segment covers no byte and cannot overlap. */
+    for ( uint32_t b = 0; b < SLOT_CODE; b++ )
+        seg_of[b] = SEG_NONE;
     for ( uint16_t i = 0; i < eh->e_phnum; i++ )
     {
         if ( ph[i].p_type != PT_LOAD )
             continue;
-        uint32_t start_i = ph[i].p_vaddr;
-        uint32_t end_i   = ph[i].p_vaddr + ph[i].p_memsz;
-        for ( uint16_t j = i + 1; j < eh->e_phnum; j++ )
+        for ( uint32_t b = ph[i].p_vaddr; b < ph[i].p_vaddr + ph[i].p_memsz; b++ )
         {
-            if ( ph[j].p_type != PT_LOAD )
-                continue;
-            uint32_t start_j = ph[j].p_vaddr;
-            uint32_t end_j   = ph[j].p_vaddr + ph[j].p_memsz;
-            if ( start_i < end_j && start_j < end_i )
+            if ( seg_of[b] != SEG_NONE )
                 return -4;
+            seg_of[b] = i;
         }
     }
+    for ( uint32_t w = 0; w < SLOT_CODE / 4 / 32; w++ )
+        abs32_site[w] = 0;
 
     /* 3. Section headers and relocations validation */
     const struct elf32_shdr *sh = 0;
@@ -518,6 +530,8 @@ static int load_elf( const struct image_entry *e, unsigned slot )
         /* Relocations for non-allocated sections (e.g. debug) are ignored. */
         if ( ( target_sh->sh_flags & SHF_ALLOC ) == 0 )
             continue;
+        if ( ( sh[i].sh_offset & 3u ) != 0 )
+            return -4;  /* records are read as structs: keep them aligned */
 
         /* Allocated section relocations: symbol table check. */
         uint32_t symtab_idx = sh[i].sh_link;
@@ -525,7 +539,8 @@ static int load_elf( const struct image_entry *e, unsigned slot )
             return -4;
         const struct elf32_shdr *sym_sh = &sh[symtab_idx];
         if ( sym_sh->sh_type != SHT_SYMTAB
-             || sym_sh->sh_entsize != 16 || ( sym_sh->sh_size % 16 ) != 0 )
+             || sym_sh->sh_entsize != 16 || ( sym_sh->sh_size % 16 ) != 0
+             || ( sym_sh->sh_offset & 3u ) != 0 )
             return -4;
         if ( !fits( sym_sh->sh_offset, sym_sh->sh_size, file_size ) )
             return -4;
@@ -554,8 +569,12 @@ static int load_elf( const struct image_entry *e, unsigned slot )
 
             if ( r_sym >= sym_count )
                 return -4;
-            /* Defined symbols only (SHN_UNDEF = 0 refused). */
-            if ( syms[r_sym].st_shndx == 0 )
+            /* The symbol must be defined in a real, loaded section. This
+             * refuses SHN_UNDEF (0), an index past the section table and
+             * the special indexes such as SHN_ABS: the loader adds the slot
+             * base, which is only right for a slot-relative address. */
+            uint16_t shndx = syms[r_sym].st_shndx;
+            if ( shndx == 0 || shndx >= shnum || ( sh[shndx].sh_flags & SHF_ALLOC ) == 0 )
                 return -4;
 
             uint32_t site = rels[r].r_offset;
@@ -575,7 +594,7 @@ static int load_elf( const struct image_entry *e, unsigned slot )
                     return -4;
 
                 /* Must lie inside a file-backed PT_LOAD segment (not in BSS). */
-                const struct elf32_phdr *seg = find_pt_load( ph, eh->e_phnum, site, 4, 1 );
+                const struct elf32_phdr *seg = find_pt_load( ph, site, 4, 1 );
                 if ( !seg )
                     return -4;
 
@@ -588,36 +607,22 @@ static int load_elf( const struct image_entry *e, unsigned slot )
                 if ( orig + base < orig )
                     return -4;
 
-                /* Reject duplicate R_ARM_ABS32 targeting the same site. */
-                for ( uint32_t prev_r = 0; prev_r < r; prev_r++ )
-                {
-                    if ( ELF32_R_TYPE( rels[prev_r].r_info ) == R_ARM_ABS32
-                         && rels[prev_r].r_offset == site )
-                        return -4;
-                }
-                for ( uint16_t prev_s = 0; prev_s < i; prev_s++ )
-                {
-                    if ( sh[prev_s].sh_type != SHT_REL )
-                        continue;
-                    uint32_t prev_target = sh[prev_s].sh_info;
-                    if ( ( sh[prev_target].sh_flags & SHF_ALLOC ) == 0 )
-                        continue;
-                    uint32_t prev_count = sh[prev_s].sh_size / 8;
-                    const struct elf32_rel *prev_rels =
-                        ( const struct elf32_rel * ) ( file + sh[prev_s].sh_offset );
-                    for ( uint32_t prev_r = 0; prev_r < prev_count; prev_r++ )
-                    {
-                        if ( ELF32_R_TYPE( prev_rels[prev_r].r_info ) == R_ARM_ABS32
-                             && prev_rels[prev_r].r_offset == site )
-                            return -4;
-                    }
-                }
+                /* Reject a second R_ARM_ABS32 for the same word, in this
+                 * or any other relocation section: the base would be
+                 * added twice. site < 3072 and word-aligned (checked). */
+                uint32_t word = site / 4;
+                uint32_t bit = 1u << ( word % 32 );
+                if ( abs32_site[word / 32] & bit )
+                    return -4;
+                abs32_site[word / 32] |= bit;
             }
             else if ( r_type == R_ARM_THM_CALL || r_type == R_ARM_THM_JUMP24 )
             {
-                /* Must be halfword-aligned and inside file-backed segment. */
-                if ( ( site & 1 ) != 0 || !fits( site, 4, load_end_mem )
-                     || !find_pt_load( ph, eh->e_phnum, site, 4, 1 ) )
+                /* A branch sits in code: halfword-aligned, in an executable
+                 * section, inside a file-backed segment. */
+                if ( ( site & 1 ) != 0 || ( target_sh->sh_flags & SHF_EXECINSTR ) == 0
+                     || !fits( site, 4, load_end_mem )
+                     || !find_pt_load( ph, site, 4, 1 ) )
                     return -4;
             }
         }
@@ -637,8 +642,19 @@ static int load_elf( const struct image_entry *e, unsigned slot )
             continue;
         if ( !fits( sh[i].sh_addr, sh[i].sh_size, SLOT_CODE ) )
             return -4;
-        if ( !find_pt_load( ph, eh->e_phnum, sh[i].sh_addr, sh[i].sh_size,
-                          sh[i].sh_type != SHT_NOBITS ) )
+        const struct elf32_phdr *seg = find_pt_load( ph, sh[i].sh_addr,
+                                                     sh[i].sh_size,
+                                                     sh[i].sh_type != SHT_NOBITS );
+        if ( !seg )
+            return -4;
+        /* The bytes the section describes must be the bytes the segment
+         * copies: same file position. BSS must lie after the segment's file
+         * content, so it really starts as zeros. */
+        if ( sh[i].sh_type != SHT_NOBITS
+             && sh[i].sh_offset != seg->p_offset + ( sh[i].sh_addr - seg->p_vaddr ) )
+            return -4;
+        if ( sh[i].sh_type == SHT_NOBITS
+             && sh[i].sh_addr - seg->p_vaddr < seg->p_filesz )
             return -4;
         if ( ( flags & SHF_EXECINSTR ) && ( flags & SHF_WRITE ) )
             return -4;  /* writable and executable at once */
@@ -668,7 +684,7 @@ static int load_elf( const struct image_entry *e, unsigned slot )
              && ( entry_raw & ~1u ) - sh[i].sh_addr <= sh[i].sh_size - 2 )
             entry_in_code = 1;
     }
-    if ( !entry_in_code || !find_pt_load( ph, eh->e_phnum, entry_raw & ~1u, 2, 1 ) )
+    if ( !entry_in_code || !find_pt_load( ph, entry_raw & ~1u, 2, 1 ) )
         return -4;
 
     /* ================================================================ */

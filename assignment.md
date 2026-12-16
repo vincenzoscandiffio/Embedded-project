@@ -1,5 +1,41 @@
 # Scratch-OS Project: Loading and Running Programs
 
+## Announcements
+
+Newest first. Whenever an announcement changes the test kit, download the
+updated `test-kit/` folder again.
+
+**2026-11-25 — `make image` in the project base now uses the command of section 6.3.**
+The old recipe in `scratch-os/project-base/` ran
+`python3 tools/mkimage.py --output build/fs.img programs`. It was a placeholder
+left in the base, and it contradicted this document: section 6.3 is correct.
+The recipe now runs `python3 tools/mkimage.py image build/fs.img` followed by
+the `NAME=PROGRAM.elf` pairs that you list in the `PROGRAMS` variable of the
+`Makefile`. Two related points:
+
+- `image` takes **ELF** files. A small-version tool converts them to SFT1
+  itself: do not run `flat` first and pass `.sft` files to `image`.
+- `flat` is still a required command for small teams. The test kit uses the
+  files it produces, because `generate_fixtures.py` builds the test image from
+  SFT1 files that are already converted.
+
+The test-kit README now also says which source file goes with which program
+name (`globals_bss_const.c` is `global_state`, `thumb_function_pointer.c` is
+`thumb_ptr`, `nonzero_slot_relocation.c` is `nonzero_slot`). No format, test or
+expected output has changed. If your `Makefile` already runs the command of
+section 6.3, you have nothing to do. Otherwise change your `image` target in the
+same way; do not overwrite your `Makefile` if you have added your own rules.
+
+**2026-11-11 — `wx_write_code` accepts any address inside slot 0.**
+The fault address printed by this test depends on where your build places
+`main` (link order, optimisation level), so it cannot be a fixed number. The
+old expected value `0x20002280` came from the reference build only. Now the
+test accepts any even address in `0x20002000..0x20002fff`; the rest of the
+transcript must still match exactly. To update: replace
+`test-kit/run_tests.py`, `test-kit/big/expected/wx_write_code.json` and
+`test-kit/README.md` with the new versions. The assignment table in
+section 7 was updated too. Small-version teams are not affected.
+
 ## 1. What the project is about
 
 In the scratch-OS we developed in class, every task is compiled and linked together with the
@@ -431,6 +467,10 @@ python3 tools/mkimage.py flat PROGRAM.elf PROGRAM.sft
 python3 tools/mkimage.py image build/fs.img NAME=PROGRAM.elf [NAME=PROGRAM.elf ...]
 ```
 
+`flat` converts one ELF file into one SFT1 file. `image` also takes **ELF**
+files, not `.sft` files: it converts each one to SFT1 itself, with the same
+conversion as `flat`, and packs the results into the image.
+
 On success, `flat` prints `SFT1: ELF -> OUTPUT (N bytes)` and `image` prints
 `IMG1: OUTPUT (N bytes, C programs)`. Before writing any output, the tool
 refuses wrong arguments, names, ELF files and results that are too large. It
@@ -733,7 +773,7 @@ files and adds four big-only tests:
 | `bad_reloc` | A relocation outside the program is refused; `help` then shows that the shell still works. |
 | `unsupported_reloc` (big only) | Type 3 prints `loader: unsupported relocation type 3`. A good program then runs in slot 0 with id 4. |
 | `truncated_elf` (big only) | A cut ELF file is refused without any fault line. A good program then runs in slot 0 with id 4. |
-| `wx_write_code` (big only) | A write into code prints `MemManage in loaded program: CFSR=0x82 address=0x20002280`. A good program then reuses slot 0 with id 8. |
+| `wx_write_code` (big only) | A write into code prints `MemManage in loaded program: CFSR=0x82 address=0x2000xxxx`. The address must be an even address inside slot 0 (`0x20002000..0x20002fff`); its exact value depends on where your build places `main`, so the test accepts any such address. A good program then reuses slot 0 with id 8. |
 | `wx_exec_data` (big only) | A jump into data prints `MemManage in loaded program: CFSR=0x1`. A good program then reuses slot 0 with id 8. |
 
 The expected transcripts also contain both boot lines, the echoed commands,
@@ -856,7 +896,8 @@ given life-cycle and fault code must stay in control. Faults while saving the
 stack frame, faults in the kernel, and faults outside loaded programs must
 remain unrecoverable.
 
-The `make image` recipe in the base is only a starting point: change it to use
-the exact `image` command with explicit `NAME=PROGRAM.elf` arguments.
+The `make image` recipe in the base runs the exact `image` command of section
+6.3 on the `NAME=PROGRAM.elf` pairs listed in the `PROGRAMS` variable of the
+`Makefile`. Fill that list and add the rules that build your ELF files.
 `make run` uses an existing image, so your build must create a real IMG1
 first. The placeholder image in the base is deliberately not a valid IMG1.

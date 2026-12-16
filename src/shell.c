@@ -64,7 +64,7 @@ static void shell_write(const char *text){
     }
 }
 
-static void shell_read_line(void){
+static unsigned shell_read_line(void){ // returns the number of stored bytes
     unsigned length = 0; // counts the number of characters read
 
     while (1) {
@@ -90,6 +90,7 @@ static void shell_read_line(void){
     }
 
     line[length] = '\0';
+    return length;
 }
 
 static void shell_list_programs(void){ // function called if ls command is entered
@@ -102,7 +103,7 @@ static void shell_list_programs(void){ // function called if ls command is enter
 
     for (int i=0; i<count; i++){
         if (sys_image_name(i, program_name, NAME_SIZE) < 0) {
-            shell_write ("error: unable to get program name\n");
+            shell_write ("error: no valid image\n"); // cannot happen with a valid image; only 6.6 messages
             return;
         }
         shell_write(program_name);
@@ -132,9 +133,11 @@ static void shell_run_program(const char *name){
 static void shell_task(void){
     while(1){ //keeps the shell running while system in execution
         shell_write("scratch> ");  //prints the prompt before any command
-        shell_read_line(); // waits for input
+        unsigned length = shell_read_line(); // waits for input
 
-        if (str_eq(line, "help")){
+        if (str_len(line) != length){ // a stored NUL byte: the line is not a command (6.6)
+            shell_write ("error: unknown command\n");
+        } else if (str_eq(line, "help")){
             shell_write ("help - show commands\n"); 
             shell_write("ls - list programs\n"); 
             shell_write("run <name> - run a program\n"); 
